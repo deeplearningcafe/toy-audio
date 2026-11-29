@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "toy-audio"
+version = "0.1.0"
+description = "A research framework for Flow Matching TTS."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "aipracticecafe" }]
+keywords = ["flow-matching", "tts", "text-to-speech", "audio", "pytorch"]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Operating System :: OS Independent",
+]
+
+dependencies = [
+  "accelerate>=1.0.0",
+  "bitsandbytes>=0.46.1",
+  "dacvae @ git+https://github.com/facebookresearch/dacvae",
+  "descript-audiotools>=0.7.2",
+  "gradio==6.16.0",
+  "h5py>=3.11.0",
+  "huggingface-hub>=0.29.0",
+  "matplotlib==3.10.9",
+  "numpy>=2.0.0",
+  "omegaconf==2.3.0",
+  "pyopenjtalk",
+  "safetensors==0.7.0",
+  "scipy==1.17.1",
+  "soundfile",
+  "toml==0.10.2",
+  "torch>=2.8.0",
+  "torch_linear_assignment==0.0.6",
+  "torchaudio",
+  "tqdm==4.67.1",
+  "transformers==4.50.0",
+]
+
+[project.optional-dependencies]
+eval = [
+  "jiwer>=3.0.0",
+  "speechmos",
+  "utmosv2 @ git+https://github.com/sarulab-speech/UTMOSv2.git",
+]
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["toy_audio*"]
+
+[project.urls]
+Homepage = "https://github.com/deeplearningcafe/toy-audio"
+Repository = "https://github.com/deeplearningcafe/toy-audio.git"

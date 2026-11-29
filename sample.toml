@@ -1,0 +1,20 @@
+[prompt]
+sample_steps = 30
+negative_prompt = ""
+cfg_scale = 3.0
+seed = 12345
+
+[[prompt.subset]]
+prompt = "水をマレーシアから買わなくてはならないのです。"
+duration_sec = 3.5
+
+[[prompt.subset]]
+prompt = "お電話ありがとうございます。ご用件をお話しください。"
+duration_sec = 4.2
+
+[[prompt.subset]]
+prompt = "今日はとてもいい天気ですね。公園へ散歩に行きましょう。"
+duration_sec = 4.5
+
+[[prompt.subset]]
+prompt = "キョウハイイテンキデスネ"
