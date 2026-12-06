@@ -636,6 +636,12 @@ class Trainer:
             x = x * audio_mask[:, None, :].to(x.dtype)
         return x
 
+    def _snap_to_patch(self, t_len: int) -> int:
+        rem = t_len % self.patch_size
+        if self.patch_size > 1 and rem != 0:
+            return t_len + self.patch_size - rem
+        return t_len
+
     def _resolve_frame_lengths(
         self,
         kana_prompts: list[str],

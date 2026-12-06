@@ -48,7 +48,7 @@ def _build_eval_items(
 
     rng = np.random.default_rng(seed)
     indices = rng.choice(len(dataset), size=n_eval, replace=False)
-    transcripts = _load_jsut_transcripts(dataset.root_dir) if is_conditional else {}
+    transcripts = _load_jsut_transcripts(dataset.root_dirs[0]) if is_conditional else {}
 
     items = []
     for idx in indices:
