@@ -115,6 +115,11 @@ class AudioDataset(Dataset):
         use_kana: bool = True,
         tiers_len: list[int] | None = None,
         tokenizer: BaseTokenizer | None = None,
+        split: str = "all",
+        val_ratio: float = 0.0,
+        val_size: int | None = None,
+        split_seed: int = 42,
+        max_seq_len: int | None = None,
     ) -> None:
         if isinstance(root_dir, (list, tuple)):
             self.root_dirs = [Path(r) for r in root_dir]
@@ -135,6 +140,7 @@ class AudioDataset(Dataset):
         self.use_kana = use_kana
         self.tiers_len = tiers_len
         self.tokenizer = tokenizer if tokenizer is not None else KanaTokenizer()
+        self._fixed_max_seq_len = max_seq_len
 
         if self.compute_normalization and self.is_latents:
             self.vae_scale = 1.0
@@ -143,6 +149,8 @@ class AudioDataset(Dataset):
         self.audio_paths, self.transcripts = self._scan_jsut()
         if len(self.audio_paths) == 0:
             raise FileNotFoundError("No JSUT entries found in root_dir.")
+
+        self._apply_split(split, val_ratio, val_size, split_seed)
 
         if self.load_into_ram:
             self.data_list, self.audio_paths, self.transcripts = self._load_to_ram()
@@ -156,6 +164,32 @@ class AudioDataset(Dataset):
     @property
     def vocab(self) -> dict[str, int]:
         return self.tokenizer.vocab
+
+    def _apply_split(
+        self,
+        split: str,
+        val_ratio: float,
+        val_size: int | None,
+        split_seed: int,
+    ) -> None:
+        """Deterministically partition scanned entries into train or val."""
+        if split == "all":
+            return
+        if split not in ("train", "val"):
+            raise ValueError(f"Unknown split: {split!r}")
+
+        n_total = len(self.audio_paths)
+        n_val = (
+            int(val_size) if val_size is not None else int(round(n_total * val_ratio))
+        )
+        if not 0 < n_val < n_total:
+            raise ValueError(f"Invalid n_val={n_val} for dataset size {n_total}")
+
+        rng = np.random.default_rng(split_seed)
+        val_idx = set(rng.permutation(n_total)[:n_val].tolist())
+        keep = [i for i in range(n_total) if (i in val_idx) == (split == "val")]
+        self.audio_paths = [self.audio_paths[i] for i in keep]
+        self.transcripts = [self.transcripts[i] for i in keep]
 
     def _scan_jsut(self) -> tuple[list[Path], list[str]]:
         """Scan JSUT subset folders via transcript_utf8.txt manifests."""
@@ -236,11 +270,16 @@ class AudioDataset(Dataset):
 
     def _build_vocab_and_tiers(self) -> None:
         """Build kana vocab and bucket samples into 4 static duration tiers."""
-        if isinstance(self.tokenizer, KanaTokenizer):
+        # only recompute if fresh instance
+        if isinstance(self.tokenizer, KanaTokenizer) and len(self.tokenizer.vocab) <= 3:
             self.tokenizer.build_vocab(self.transcripts)
 
         prompt_lens = [self.tokenizer.get_length(p) for p in self.transcripts]
-        self.max_seq_len = max(16, max(prompt_lens))
+        self.max_seq_len = (
+            self._fixed_max_seq_len
+            if self._fixed_max_seq_len is not None
+            else max(16, max(prompt_lens))
+        )
 
         if self.is_latents:
             with ThreadPoolExecutor(max_workers=self.num_workers) as ex:

@@ -11,11 +11,36 @@ import torch
 import torch.nn as nn
 
 from toy_audio.data.tokenizer import KanaTokenizer
-from toy_audio.losses import GeneralDiffusionLoss, deep_supervision_weights
+from toy_audio.losses import (
+    GeneralDiffusionLoss,
+    deep_supervision_weights,
+    DurationLoss,
+)
 from toy_audio.models.aux_models import KanaTextEncoder
 from toy_audio.models.dual_stream import DualStreamDiT
+from toy_audio.models.layers import TokenSumDurationPredictor
+from toy_audio.models.zipformer import ZipformerTTS
 from toy_audio.paths.scheduler import LinearSchedule
 from toy_audio.utils.checkpointing import load_checkpoint_vocab
+
+
+def get_duration_predictor(config, device):
+    """Build optional TokenSumDurationPredictor for variable-length TTS."""
+    if not config.get("use_duration_predictor", False):
+        return None
+    if not config.get("is_conditional", False):
+        raise ValueError("Duration predictor requires is_conditional=True")
+
+    text_dim = config.get("cross_attention_dim") or 256
+    predictor = TokenSumDurationPredictor(
+        text_dim=text_dim,
+        hidden_dim=config.get("duration_hidden_dim", 256),
+        num_layers=config.get("duration_layers", 3),
+        kernel_size=config.get("duration_kernel_size", 5),
+    ).to(device)
+    n_params = sum(p.numel() for p in predictor.parameters() if p.requires_grad)
+    logging.info(f"DurationPredictor params: {n_params / 1e6:.2f} M")
+    return predictor
 
 
 def get_model(config, device):
@@ -48,36 +73,82 @@ def get_model(config, device):
         ).to(device)
 
     model_type = config.get("model_type", "dual_stream")
-    if model_type != "dual_stream":
+    in_channels = config.get("in_channels", 32)
+    text_dim = cross_attention_dim or 256
+
+    if model_type == "dual_stream":
+        dit = DualStreamDiT(
+            in_channels=in_channels,
+            out_channels=in_channels,
+            patch_size=patch_size,
+            hidden_size=config["hidden_dim"],
+            depth=config["depth"],
+            num_heads=config.get("num_heads", 12),
+            mlp_ratio=config.get("mlp_ratio", 4.0),
+            text_embed_dim=cross_attention_dim or 256,
+            use_checkpointing=config.get("use_gradient_checkpointing", False),
+            eps=config.get("eps", 1e-5),
+            norm_type=config.get("norm_type", "layer_norm"),
+            activation_func=config.get("activation_func", "geglu"),
+            skip_checkpointing_layers=config.get("skip_checkpointing_layers", 0),
+            num_loops=config.get("num_loops", 1),
+            loop_split=config.get("loop_split", None),
+            use_xsa=config.get("use_xsa", None),
+            checkpoint_attn=config.get("checkpoint_attn", None),
+            half_rope=config.get("half_rope", True),
+        ).to(device)
+    elif model_type == "zipformer":
+        fm_dim = config.get("hidden_dim", 512)
+        ffn_dim = config.get(
+            "fm_decoder_ffn_dim",
+            int(fm_dim * config.get("mlp_ratio", 3.0)),
+        )
+        dit = ZipformerTTS(
+            in_channels=in_channels,
+            out_channels=in_channels,
+            text_embed_dim=text_dim,
+            text_encoder_dim=config.get("text_encoder_dim", 192),
+            text_encoder_layers=config.get("text_encoder_layers", 4),
+            text_encoder_ffn_dim=config.get("text_encoder_ffn_dim", 512),
+            text_encoder_heads=config.get("text_encoder_heads", 4),
+            text_encoder_kernel=config.get("text_encoder_kernel", 9),
+            text_cond_dim=config.get("text_cond_dim", 128),
+            fm_decoder_dim=fm_dim,
+            fm_decoder_downsampling=tuple(
+                config.get("fm_decoder_downsampling", (1, 2, 4, 2, 1))
+            ),
+            fm_decoder_layers=tuple(config.get("fm_decoder_layers", (2, 2, 4, 4, 4))),
+            fm_decoder_kernels=tuple(
+                config.get("fm_decoder_kernels", (31, 15, 7, 15, 31))
+            ),
+            fm_decoder_ffn_dim=ffn_dim,
+            fm_decoder_heads=config.get("num_heads", 4),
+            query_head_dim=config.get("query_head_dim", 32),
+            value_head_dim=config.get("value_head_dim", 12),
+            pos_head_dim=config.get("pos_head_dim", 4),
+            pos_dim=config.get("pos_dim", 48),
+            time_embed_dim=config.get("time_embed_dim", 192),
+            dropout=config.get("dropout", 0.0),
+            is_conditional=config.get("is_conditional", False),
+        ).to(device)
+    else:
         raise ValueError(f"Unsupported audio model_type: {model_type}")
 
-    in_channels = config.get("in_channels", 32)
-    dit = DualStreamDiT(
-        in_channels=in_channels,
-        out_channels=in_channels,
-        patch_size=patch_size,
-        hidden_size=config["hidden_dim"],
-        depth=config["depth"],
-        num_heads=config.get("num_heads", 12),
-        mlp_ratio=config.get("mlp_ratio", 4.0),
-        text_embed_dim=cross_attention_dim or 256,
-        use_checkpointing=config.get("use_gradient_checkpointing", False),
-        eps=config.get("eps", 1e-5),
-        norm_type=config.get("norm_type", "layer_norm"),
-        activation_func=config.get("activation_func", "geglu"),
-        skip_checkpointing_layers=config.get("skip_checkpointing_layers", 0),
-        num_loops=config.get("num_loops", 1),
-        loop_split=config.get("loop_split", None),
-        use_xsa=config.get("use_xsa", None),
-        checkpoint_attn=config.get("checkpoint_attn", None),
-        half_rope=config.get("half_rope", True),
-    ).to(device)
-
+    duration_predictor = get_duration_predictor(config, device)
     model = (
         nn.ModuleDict({"unet": dit, "text_enc": text_enc})
         if text_enc is not None
         else dit
     )
+    if duration_predictor is not None:
+        model["duration_predictor"] = duration_predictor
+
+    if config.get("train_duration_only", False):
+        if duration_predictor is None:
+            raise ValueError("train_duration_only requires use_duration_predictor=True")
+        dit.requires_grad_(False)
+        text_enc.requires_grad_(False)
+
     num_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
     logging.info(f"Trainable parameters in model: {num_params / 1e6:.2f} M")
     return model
@@ -88,6 +159,11 @@ def get_schedule_loss(config, model, prediction_target, device):
     if schedule_type != "linear":
         raise ValueError(f"Unsupported schedule_type: {schedule_type}")
     schedule = LinearSchedule(device=device)
+
+    if config.get("train_duration_only", False):
+        loss_fn = DurationLoss(delta=config.get("duration_huber_delta", 0.1))
+        return schedule, loss_fn, model
+
     base_model = (
         model["unet"]
         if isinstance(model, (dict, nn.ModuleDict)) and "unet" in model

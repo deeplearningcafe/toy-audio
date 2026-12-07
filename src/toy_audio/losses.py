@@ -83,19 +83,11 @@ def min_snr_gamma(t, snr, gamma=5.0):
     return snr_weight
 
 
-def debias_snr(t, snr):
-    snr_weight = 1.0 / torch.sqrt(snr)
-    return snr_weight.to(t.device)
-
-
 # logic from https://github.com/bluvoll/sd-scripts-f2vae/blob/main/library/train_util.py
 def euclidean_optimal_transport(
     X: torch.Tensor, Y: torch.Tensor, backend: str = "auto"
 ):
-    """Compute an optimal assignment under Euclidean (L2) distance.
-    Cosine assumes data perfectly normalized, for latents works buts
-    for raw images better L2
-    """
+    """Compute an optimal assignment under Euclidean (L2) distance."""
     # X and Y are shape (B, D)
     # torch.cdist computes the pairwise L2 distance matrix of shape (B, B)
     cost = torch.cdist(X, Y, p=2.0)
@@ -359,3 +351,37 @@ class GeneralDiffusionLoss(nn.Module):
                 eps = self._compute_ot_eps(data, eps)
 
         return self._compiled_loss_step(model, data, eps, prompt, audio_mask=audio_mask)
+
+
+class DurationLoss(nn.Module):
+    """Log-space Huber loss for TokenSumDurationPredictor."""
+
+    def __init__(self, delta: float = 0.1) -> None:
+        super().__init__()
+        self.delta = delta
+
+    def forward(
+        self,
+        model: nn.ModuleDict,
+        x: torch.Tensor,
+        prompt: tuple[torch.Tensor, torch.Tensor] | None = None,
+        audio_mask: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor:
+        if prompt is None or audio_mask is None:
+            raise ValueError("DurationLoss requires both prompt and audio_mask.")
+
+        prompt_tokens, prompt_mask = prompt
+        with torch.no_grad():
+            text_embeds, _ = model["text_enc"](prompt)
+
+        pad_id = model["text_enc"].pad_id
+        valid = prompt_tokens[:, 0] != pad_id
+        assert valid.any(), "All prompts in batch were empty/dropped."
+
+        pred_frames = model["duration_predictor"](text_embeds, prompt_mask)
+        gt_frames = audio_mask.sum(dim=1)
+
+        pred_log = torch.log1p(pred_frames[valid].float().clamp(min=0.0))
+        gt_log = torch.log1p(gt_frames[valid].float().clamp(min=0.0))
+        return torch.nn.functional.huber_loss(pred_log, gt_log, delta=self.delta)

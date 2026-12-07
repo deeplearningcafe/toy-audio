@@ -106,6 +106,12 @@ def run_evaluation(args):
 
     is_cond = config.get("is_conditional", False)
     is_latents = config.get("is_latents", True)
+    val_ratio = float(config.get("val_ratio", 0.0) or 0.0)
+    val_size = config.get("val_size", None)
+    split_seed = int(config.get("split_seed", seed))
+    has_val = val_ratio > 0.0 or (val_size is not None and val_size > 0)
+    split = args.split or ("val" if has_val else "all")
+
     dataset = AudioDataset(
         root_dir=config["data_dir"],
         num_workers=config.get("num_workers", 4),
@@ -118,6 +124,10 @@ def run_evaluation(args):
         cfg_dropout_prob=0.0,
         use_kana=config.get("use_kana", True),
         tiers_len=config.get("tiers_len", None),
+        split=split,
+        val_ratio=val_ratio,
+        val_size=val_size,
+        split_seed=split_seed,
     )
 
     config["vae_scale"] = float(dataset.vae_scale)
@@ -138,7 +148,7 @@ def run_evaluation(args):
     if ref_cache is None:
         ds_name = Path(config["data_dir"]).name
         ref_cache = (
-            f"results/eval_cache/{ds_name}_n{len(eval_items)}"
+            f"results/eval_cache/{ds_name}_{split}_n{len(eval_items)}"
             f"_s{seed}_{args.acoustic_metric}.json"
         )
 
@@ -194,6 +204,12 @@ if __name__ == "__main__":
         default="utmosv2",
     )
     parser.add_argument("--ref_cache_path", type=str, default=None)
+    parser.add_argument(
+        "--split",
+        type=str,
+        choices=["all", "train", "val"],
+        default=None,
+    )
     parser.add_argument("--compile", action="store_true")
     parser.add_argument("opts", nargs=argparse.REMAINDER)
 

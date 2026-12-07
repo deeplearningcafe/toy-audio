@@ -132,7 +132,7 @@ def compute_curvature(trajectories):
     Flow Matching (ODE) aims for straight paths (curvature ~ 1.0).
     DDPM (SDE) often has chaotic/curved paths (curvature >> 1.0).
 
-    Supports both flattened data (B, T, D) and image data (B, T, C, H, W).
+    Supports flattened data (B, Steps, D) and 1D audio latents (B, Steps, C, T).
 
     Args:
         trajectories (np.ndarray or torch.Tensor): Shape (B, Steps, D) or (B, Steps, C, H, W)

@@ -607,3 +607,76 @@ class MultimodalRopeEmbedder(nn.Module):
             cos.append(F.embedding(pos, cos_table))
             sin.append(F.embedding(pos, sin_table))
         return torch.cat(cos, dim=-1), torch.cat(sin, dim=-1)
+
+
+class DurationBlock(nn.Module):
+    """Masked 1D depthwise conv + SwiGLU block for token durations."""
+
+    def __init__(
+        self,
+        dim: int,
+        hidden_dim: int,
+        kernel_size: int = 5,
+    ) -> None:
+        super().__init__()
+        self.norm1 = MixedPrecisionRMSNorm(dim)
+        self.conv = nn.Conv1d(
+            dim,
+            dim,
+            kernel_size=kernel_size,
+            padding=kernel_size // 2,
+            groups=dim,
+        )
+        self.norm2 = MixedPrecisionRMSNorm(dim)
+        self.w12 = nn.Linear(dim, 2 * hidden_dim)
+        self.w3 = nn.Linear(hidden_dim, dim)
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        mask_3d: torch.Tensor,
+    ) -> torch.Tensor:
+        h = self.norm1(x) * mask_3d
+        h = self.conv(h.transpose(1, 2)).transpose(1, 2)
+        x = (x + h) * mask_3d
+        x1, x2 = self.w12(self.norm2(x)).chunk(2, dim=-1)
+        return (x + self.w3(F.silu(x1) * x2)) * mask_3d
+
+
+class TokenSumDurationPredictor(nn.Module):
+    """Predicts total latent frames by summing per-token durations."""
+
+    def __init__(
+        self,
+        text_dim: int,
+        hidden_dim: int = 256,
+        num_layers: int = 3,
+        kernel_size: int = 5,
+    ) -> None:
+        super().__init__()
+        self.in_proj = nn.Linear(text_dim, hidden_dim)
+        self.blocks = nn.ModuleList(
+            [
+                DurationBlock(
+                    hidden_dim,
+                    hidden_dim * 2,
+                    kernel_size=kernel_size,
+                )
+                for _ in range(num_layers)
+            ]
+        )
+        self.out_norm = MixedPrecisionRMSNorm(hidden_dim)
+        self.head = nn.Linear(hidden_dim, 1)
+
+    def forward(
+        self,
+        text_embeds: torch.Tensor,
+        text_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        mask_3d = text_mask.unsqueeze(-1).to(text_embeds.dtype)
+        h = self.in_proj(text_embeds) * mask_3d
+        for blk in self.blocks:
+            h = blk(h, mask_3d)
+        # Non-negative frame contribution per token
+        per_tok = F.softplus(self.head(self.out_norm(h))).squeeze(-1)
+        return (per_tok * text_mask.to(per_tok.dtype)).sum(dim=-1)

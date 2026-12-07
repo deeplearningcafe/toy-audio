@@ -3,6 +3,7 @@ import logging
 import os
 
 from omegaconf import OmegaConf
+from safetensors import safe_open
 from safetensors.torch import load_file, save_file
 import torch
 import torch.nn as nn
@@ -12,6 +13,7 @@ def _load_sanitized_state_dict(
     module: nn.Module,
     state_dict: dict[str, torch.Tensor],
     skip_text_enc: bool = False,
+    allow_missing_duration: bool = False,
 ) -> None:
     """Load state_dict into module with strict shape and key checks."""
     target_state = module.state_dict()
@@ -47,6 +49,10 @@ def _load_sanitized_state_dict(
         for k in target_state.keys()
         if k not in sanitized
         and not (skip_text_enc and _normalize_param_key(k).startswith("text_enc."))
+        and not (
+            allow_missing_duration
+            and _normalize_param_key(k).startswith("duration_predictor.")
+        )
     ]
     if missing or unexpected:
         raise RuntimeError(
@@ -55,7 +61,8 @@ def _load_sanitized_state_dict(
             f"  Unexpected key(s): {unexpected}"
         )
 
-    module.load_state_dict(sanitized, strict=not skip_text_enc)
+    strict = not (skip_text_enc or allow_missing_duration)
+    module.load_state_dict(sanitized, strict=strict)
 
 
 def _normalize_param_key(k: str) -> str:
@@ -64,6 +71,17 @@ def _normalize_param_key(k: str) -> str:
     if k.startswith("unet."):
         k = k[5:]
     return k
+
+
+def checkpoint_has_duration_predictor(checkpoint_dir: str) -> bool:
+    """Return True if model.safetensors contains duration_predictor keys."""
+    model_path = os.path.join(checkpoint_dir, "model.safetensors")
+    if not os.path.exists(model_path):
+        return False
+    with safe_open(model_path, framework="pt", device="cpu") as f:
+        return any(
+            _normalize_param_key(k).startswith("duration_predictor.") for k in f.keys()
+        )
 
 
 def save_checkpoint(
@@ -136,6 +154,7 @@ def save_checkpoint(
             "num_heads": cfg_dict.get("num_heads", 12),
             "cross_attention_dim": cfg_dict.get("cross_attention_dim", 256),
             "is_conditional": cfg_dict.get("is_conditional", False),
+            "use_duration_predictor": cfg_dict.get("use_duration_predictor", False),
             "is_latents": cfg_dict.get("is_latents", True),
             "vae_pretrained": cfg_dict.get(
                 "vae_pretrained", "Aratako/Semantic-DACVAE-Japanese-32dim"
@@ -200,6 +219,7 @@ def load_from_checkpoint(
     scheduler=None,
     ema=None,
     skip_text_enc: bool = False,
+    allow_missing_duration: bool = False,
 ) -> tuple[int, dict, dict]:
     """Load model, optimizer, scheduler, EMA, and metadata from checkpoint."""
     logging.info(f"Loading checkpoint from {checkpoint_dir}")
@@ -207,7 +227,12 @@ def load_from_checkpoint(
         model_path = os.path.join(checkpoint_dir, "model.safetensors")
         if os.path.exists(model_path):
             state_dict = load_file(model_path)
-            _load_sanitized_state_dict(model, state_dict, skip_text_enc=skip_text_enc)
+            _load_sanitized_state_dict(
+                model,
+                state_dict,
+                skip_text_enc=skip_text_enc,
+                allow_missing_duration=allow_missing_duration,
+            )
 
     if ema is not None and getattr(ema, "use_ema", False):
         ema_path = os.path.join(checkpoint_dir, "ema_model.safetensors")
@@ -217,7 +242,10 @@ def load_from_checkpoint(
             if ema.ema_model is not None:
                 ema_dict = load_file(ema_path)
                 _load_sanitized_state_dict(
-                    ema.ema_model, ema_dict, skip_text_enc=skip_text_enc
+                    ema.ema_model,
+                    ema_dict,
+                    skip_text_enc=skip_text_enc,
+                    allow_missing_duration=allow_missing_duration,
                 )
 
     if optimizer is not None:

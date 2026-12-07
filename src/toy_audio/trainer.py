@@ -14,6 +14,7 @@ from tqdm.auto import tqdm
 from toy_audio.models.aux_models import EMAModel
 from toy_audio.paths.sampling import generate_samples
 from toy_audio.utils.checkpointing import (
+    checkpoint_has_duration_predictor,
     load_checkpoint_config,
     load_checkpoint_vocab,
     load_from_checkpoint,
@@ -69,7 +70,7 @@ class Trainer:
         self.gradient_accumulation_steps = self.config.get(
             "gradient_accumulation_steps", 1
         )
-        self.use_cpu_accumulator = self.config.get("use_cpu_accumulator", False)
+        self.train_duration_only = bool(config.get("train_duration_only", False))
 
         self.vae = None
         if self.is_latents:
@@ -146,17 +147,27 @@ class Trainer:
 
         self.start_epoch = 0
         if resume_dir is not None:
-            ignore_sched = self.config.get(
-                "ignore_checkpoint_scheduler", False
-            ) or not self.config.get("use_scheduler", True)
-            ignore_opt = self.config.get("ignore_checkpoint_optimizer", False)
-            self.start_epoch, ckpt_cfg, ckpt_vocab = load_from_checkpoint(
+            has_dur = checkpoint_has_duration_predictor(resume_dir)
+            fresh_dur = self.train_duration_only and not has_dur
+
+            ignore_opt = fresh_dur or self.config.get(
+                "ignore_checkpoint_optimizer", False
+            )
+            ignore_sched = (
+                fresh_dur
+                or self.config.get("ignore_checkpoint_scheduler", False)
+                or not self.config.get("use_scheduler", True)
+            )
+            start_epoch, ckpt_cfg, ckpt_vocab = load_from_checkpoint(
                 checkpoint_dir=resume_dir,
                 model=self.model,
                 optimizer=None if ignore_opt else self.optimizer,
                 scheduler=None if ignore_sched else self.scheduler,
                 ema=self.ema,
+                allow_missing_duration=fresh_dur,
             )
+            self.start_epoch = 0 if fresh_dur else start_epoch
+
             if ignore_sched or ignore_opt:
                 skip_warmup = self.config.get("skip_warmup", False)
                 self.optimizer, self.scheduler = create_optim_scheduler(
@@ -173,6 +184,7 @@ class Trainer:
                         optimizer=self.optimizer,
                         scheduler=None,
                         ema=self.ema,
+                        allow_missing_duration=fresh_dur,
                     )
                 torch.cuda.empty_cache()
 
@@ -199,7 +211,11 @@ class Trainer:
             6 if not self.config.get("use_gradient_checkpointing", False) else 7
         )
 
-        if hasattr(torch, "compile") and config.get("compile_model", True):
+        if (
+            hasattr(torch, "compile")
+            and config.get("compile_model", True)
+            and not self.train_duration_only
+        ):
             logging.info("Compiling model with torch.compile...")
             patch_torch_compile()
             patch_compiled_autograd()
@@ -237,22 +253,21 @@ class Trainer:
         print(f"Loaded {len(configs)} prompts.")
         return configs
 
-    def train_step(self, batch):
+    def _prepare_batch(self, batch):
         if self.conditional:
             x, audio_mask, prompt_tokens, prompt_mask = batch
             prompt_tokens = prompt_tokens.to(self.device, non_blocking=True)
             prompt_mask = prompt_mask.to(self.device, non_blocking=True)
-            torch._dynamo.maybe_mark_dynamic(prompt_tokens, 1)
-            torch._dynamo.maybe_mark_dynamic(prompt_mask, 1)
             prompt = (prompt_tokens, prompt_mask)
         else:
             x, audio_mask = batch
             prompt = None
-
         x = x.to(self.device, non_blocking=True).float()
         audio_mask = audio_mask.to(self.device, non_blocking=True)
-        torch._dynamo.maybe_mark_dynamic(x, 2)
-        torch._dynamo.maybe_mark_dynamic(audio_mask, 1)
+        return x, prompt, audio_mask
+
+    def train_step(self, batch):
+        x, prompt, audio_mask = self._prepare_batch(batch)
 
         with torch.autocast(
             device_type=self.device,
@@ -268,9 +283,39 @@ class Trainer:
             scaled_loss.backward()
         return loss
 
+    @torch.no_grad()
+    def validate_epoch(self, val_dataloader):
+        """Compute deterministic validation loss over val_dataloader."""
+        self.model.eval()
+        total_loss = torch.tensor([0.0], device=self.device)
+        devices = [torch.cuda.current_device()] if "cuda" in str(self.device) else []
+
+        # Fixed seed removes timestep/noise variance across epochs
+        with torch.random.fork_rng(devices=devices):
+            torch.manual_seed(int(self.config.get("seed", 42)))
+            with self.ema.average_parameters(self.model):
+                for batch in val_dataloader:
+                    x, prompt, audio_mask = self._prepare_batch(batch)
+                    with torch.autocast(
+                        device_type=self.device,
+                        dtype=self.autocast_dtype,
+                        enabled=self.autocast_enabled,
+                    ):
+                        loss = self.loss_fn(
+                            self.model, x, prompt, audio_mask=audio_mask
+                        )
+                    total_loss += loss.detach()
+
+        return total_loss.item() / len(val_dataloader)
+
     def train_epoch(self, dataloader):
         """Returns the epoch mean loss and throughput metrics."""
-        self.model.train()
+        if self.train_duration_only:
+            self.model.eval()
+            self.model["duration_predictor"].train()
+        else:
+            self.model.train()
+        trainable_params = [p for p in self.model.parameters() if p.requires_grad]
         total_loss = torch.tensor([0.0], device=self.device)
         self.optimizer.zero_grad(set_to_none=True)
 
@@ -318,15 +363,13 @@ class Trainer:
                     if self.grad_clip > 0.0:
                         self.scaler.unscale_(self.optimizer)
                         norm_unet = torch.nn.utils.clip_grad_norm_(
-                            self.model.parameters(), self.grad_clip
+                            trainable_params, self.grad_clip
                         )
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                 else:
                     if self.grad_clip > 0.0:
-                        torch.nn.utils.clip_grad_norm_(
-                            self.model.parameters(), self.grad_clip
-                        )
+                        torch.nn.utils.clip_grad_norm_(trainable_params, self.grad_clip)
                     self.optimizer.step()
 
                 self.optimizer.zero_grad(set_to_none=True)
@@ -355,6 +398,8 @@ class Trainer:
         save_interval=0,
         timestamp=None,
         num_steps=30,
+        val_dataloader=None,
+        val_interval=1,
     ):
         """
         Trains for the given epochs and prints the loss in the interval
@@ -382,10 +427,18 @@ class Trainer:
 
             loss, metrics = self.train_epoch(dataloader)
 
+            val_loss = None
+            if val_dataloader is not None and (
+                (epoch + 1) % val_interval == 0 or (epoch + 1) == epochs
+            ):
+                val_loss = self.validate_epoch(val_dataloader)
+
             if (epoch + 1) % log_interval == 0 or (epoch + 1) == epochs:
                 lr_val = self.optimizer.param_groups[0]["lr"]
+                val_str = f"Val: {val_loss:.6f} | " if val_loss is not None else ""
                 logging.info(
                     f"[Epoch {epoch + 1}/{epochs}] Loss: {loss:.6f} | "
+                    f"{val_str}"
                     f"Clips/s: {metrics['clips_per_sec']:.2f} | "
                     f"Tokens/s: {metrics['tokens_per_sec']:.2f} | "
                     f"TFLOPS: {metrics['tflops']:.2f} | "
@@ -656,6 +709,9 @@ class Trainer:
 
         max_frames = self.config.get("max_sample_frames", 15 * latent_fps)
         default_frames = self.config.get("sample_frames", 5 * latent_fps)
+        has_dur = (
+            isinstance(self.model, nn.ModuleDict) and "duration_predictor" in self.model
+        )
         frames = []
         for i, p in enumerate(kana_prompts):
             if sample_cfgs is not None and i < len(sample_cfgs):
@@ -668,8 +724,15 @@ class Trainer:
                     continue
             if not p:
                 frames.append(default_frames)
+            elif has_dur:
+                dur_pred = self.model["duration_predictor"]
+                dur_pred.eval()
+                with torch.no_grad():
+                    embeds, mask = self.model["text_enc"]([p])
+                    pred = dur_pred(embeds, mask)
+                n_frames = int(pred.round().item())
+                frames.append(max(10, min(max_frames, n_frames)))
             else:
-                # ~6.25 kana/sec at 25 Hz -> ~4 frames/kana + short margin
                 est = int(len(p) * 4.0) + 15
                 frames.append(max(latent_fps, min(max_frames, est)))
         return frames
