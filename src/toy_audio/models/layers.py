@@ -16,9 +16,6 @@ except ImportError:
     pass
 
 
-_ROPE_CACHE = {}
-
-
 def apply_rotary_emb(x: torch.Tensor, rotary_emb: torch.Tensor) -> torch.Tensor:
     """
     Applies Rotary Position Embeddings to the input tensor.

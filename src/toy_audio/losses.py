@@ -139,6 +139,9 @@ class GeneralDiffusionLoss(nn.Module):
         use_cfm: bool = False,
         noise_scale: float = 1.0,
         exit_weights: list[float] | None = None,
+        use_infilling: bool = False,
+        infilling_mask_range: tuple[float, float] = (0.7, 1.0),
+        infilling_uncond_prob: float = 0.2,
     ):
         super().__init__()
         self.schedule = schedule
@@ -151,6 +154,9 @@ class GeneralDiffusionLoss(nn.Module):
         self.train_shift = train_shift
         self.use_cfm = use_cfm if is_conditional else False
         self.noise_scale = noise_scale
+        self.use_infilling = use_infilling
+        self.infilling_mask_range = tuple(infilling_mask_range)
+        self.infilling_uncond_prob = infilling_uncond_prob
         if exit_weights is not None and len(exit_weights) < 2:
             raise ValueError("exit_weights needs at least two loop weights")
         self.exit_weights = list(exit_weights) if exit_weights is not None else None
@@ -268,9 +274,40 @@ class GeneralDiffusionLoss(nn.Module):
         denom = (mask.sum(dim=(1, 2)) * data.shape[1]).clamp(min=1.0)
         return (masked_sum / denom).mean()
 
+    def _sample_infilling_mask(
+        self,
+        audio_mask: torch.Tensor | None,
+        bsz: int,
+        seq_len: int,
+        device: torch.device,
+    ) -> torch.Tensor:
+        """Sample contiguous [True=predict, False=clean context] span."""
+        valid_lens = (
+            audio_mask.sum(dim=1)
+            if audio_mask is not None
+            else torch.full((bsz,), seq_len, device=device, dtype=torch.long)
+        )
+        lo, hi = self.infilling_mask_range
+        frac = lo + (hi - lo) * torch.rand((bsz,), device=device)
+        if self.infilling_uncond_prob > 0.0:
+            full = torch.rand((bsz,), device=device) < self.infilling_uncond_prob
+            frac = torch.where(full, torch.ones_like(frac), frac)
+
+        mask_len = torch.round(frac * valid_lens.float()).long().clamp(min=1)
+        max_start = (valid_lens - mask_len).clamp(min=0)
+        start = (
+            (torch.rand((bsz,), device=device) * (max_start + 1).float()).floor().long()
+        )
+
+        pos = torch.arange(seq_len, device=device)[None, :]
+        infill_mask = (pos >= start[:, None]) & (pos < (start + mask_len)[:, None])
+        if audio_mask is not None:
+            infill_mask = infill_mask & audio_mask.bool()
+        return infill_mask
+
     def _compiled_loss_step(self, model, data, eps, prompt, audio_mask=None):
         """Full compilable loss execution pass without graph breaks."""
-        bsz = data.shape[0]
+        bsz, _, seq_len = data.shape
         device = data.device
 
         t = self.timestep_sampling_fn(bsz, device, shift=self.train_shift)
@@ -286,8 +323,21 @@ class GeneralDiffusionLoss(nn.Module):
 
         z_t = alpha * data + sigma * eps
 
+        loss_mask = audio_mask
+        model_in = z_t
+        if self.use_infilling:
+            infill_mask = self._sample_infilling_mask(audio_mask, bsz, seq_len, device)
+            # Clean x_1 on unmasked frames, zeros on target frames to predict
+            speech_cond = torch.where(infill_mask[:, None, :], 0.0, data)
+            if audio_mask is not None:
+                speech_cond = speech_cond * audio_mask[:, None, :].to(speech_cond.dtype)
+            model_in = torch.cat([z_t, speech_cond], dim=1)
+            loss_mask = infill_mask
+
         if self.exit_weights is None:
-            raw_pred = self.model_forward(model, z_t, t, prompt, audio_mask=audio_mask)
+            raw_pred = self.model_forward(
+                model, model_in, t, prompt, audio_mask=audio_mask
+            )
             return self._compute_prediction_loss(
                 raw_pred,
                 z_t,
@@ -298,14 +348,14 @@ class GeneralDiffusionLoss(nn.Module):
                 sigma,
                 d_alpha,
                 d_sigma,
-                audio_mask=audio_mask,
+                audio_mask=loss_mask,
             )
 
         num_loops = len(self.exit_weights)
         exit_loops = tuple(range(1, num_loops))
         final_pred, exit_preds = self.model_forward(
             model,
-            z_t,
+            model_in,
             t,
             prompt,
             audio_mask=audio_mask,
@@ -321,7 +371,7 @@ class GeneralDiffusionLoss(nn.Module):
             sigma,
             d_alpha,
             d_sigma,
-            audio_mask=audio_mask,
+            audio_mask=loss_mask,
         )
         for r, w in zip(exit_loops, self.exit_weights[:-1]):
             exit_loss = self._compute_prediction_loss(
@@ -334,7 +384,7 @@ class GeneralDiffusionLoss(nn.Module):
                 sigma,
                 d_alpha,
                 d_sigma,
-                audio_mask=audio_mask,
+                audio_mask=loss_mask,
             )
             total_loss = total_loss + w * exit_loss
         return total_loss

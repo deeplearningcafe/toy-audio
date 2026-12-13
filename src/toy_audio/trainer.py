@@ -71,6 +71,7 @@ class Trainer:
             "gradient_accumulation_steps", 1
         )
         self.train_duration_only = bool(config.get("train_duration_only", False))
+        self.use_infilling = bool(config.get("use_infilling", False))
 
         self.vae = None
         if self.is_latents:
@@ -653,6 +654,7 @@ class Trainer:
                     shift=self.config.get("sample_shift", 1.0),
                     noise_scale=noise_scale,
                     cfg_interval=self.config.get("cfg_interval", [0.5, 1.0]),
+                    use_infilling=self.use_infilling,
                     num_loops=(
                         num_loops
                         if num_loops is not None

@@ -88,6 +88,7 @@ def run_evaluation(args):
     config["resume_from_checkpoint"] = args.checkpoint_dir
     config["use_scheduler"] = False
     config["cfg_dropout_prob"] = 0.0
+    config["train_duration_only"] = False
     config["compile_model"] = args.compile
 
     seed = int(config.get("seed", 42))
@@ -172,6 +173,7 @@ def run_evaluation(args):
         asr_model_id=args.asr_model_id,
         acoustic_metric=args.acoustic_metric,
         ref_cache_path=ref_cache,
+        use_pred_duration=args.use_pred_duration,
     )
 
 
@@ -211,6 +213,11 @@ if __name__ == "__main__":
         default=None,
     )
     parser.add_argument("--compile", action="store_true")
+    parser.add_argument(
+        "--use_pred_duration",
+        action="store_true",
+        help="Use DurationPredictor instead of oracle lengths.",
+    )
     parser.add_argument("opts", nargs=argparse.REMAINDER)
 
     run_evaluation(parser.parse_args())

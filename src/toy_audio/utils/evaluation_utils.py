@@ -138,17 +138,23 @@ def evaluate_model(
     acoustic_metric: str = "utmosv2",
     ref_cache_path: str | None = None,
     num_vis: int = 8,
+    use_pred_duration: bool = False,
 ) -> dict[str, float]:
     """Evaluate TTS checkpoint via Curvature, Kana-CER, and UTMOSv2."""
     logging.info(f"\n--- Evaluating {prefix} ({len(eval_items)} samples) ---")
     is_cond = trainer.conditional
     vae_sr = trainer.vae.sample_rate
+    if use_pred_duration and not (
+        isinstance(trainer.model, torch.nn.ModuleDict)
+        and "duration_predictor" in trainer.model
+    ):
+        raise ValueError("use_pred_duration requires duration_predictor.")
 
     # 1. Qualitative samples + ODE trajectory curvature
     n_vis = min(num_vis, len(eval_items))
     vis_items = eval_items[:n_vis]
     vis_prompts = [x["prompt"] for x in vis_items] if is_cond else None
-    vis_frames = [x["num_frames"] for x in vis_items]
+    vis_frames = None if use_pred_duration else [x["num_frames"] for x in vis_items]
     vis_wavs, traj = trainer.sample(
         pred_target,
         n_vis,
@@ -192,7 +198,7 @@ def evaluate_model(
         for start in range(0, len(eval_items), batch_size):
             batch = eval_items[start : start + batch_size]
             b_prompts = [x["prompt"] for x in batch] if is_cond else None
-            b_frames = [x["num_frames"] for x in batch]
+            b_frames = None if use_pred_duration else [x["num_frames"] for x in batch]
             batch_wavs = trainer.sample(
                 pred_target,
                 len(batch),
@@ -212,6 +218,21 @@ def evaluate_model(
                 gen_paths.append(out_path)
 
         results: dict[str, float] = {"curvature": curvature}
+        if (
+            is_cond
+            and isinstance(trainer.model, torch.nn.ModuleDict)
+            and ("duration_predictor" in trainer.model)
+        ):
+            fps = float(trainer.config.get("latent_fps", 25))
+            with trainer.ema.average_parameters(trainer.model):
+                pred_f = trainer._resolve_frame_lengths(
+                    [x["ref_kana"] for x in eval_items], None, int(fps)
+                )
+            gt_f = [x["num_frames"] for x in eval_items]
+            mae_f = float(np.mean(np.abs(np.array(pred_f) - np.array(gt_f))))
+            results["dur_mae_frames"] = mae_f
+            results["dur_mae_sec"] = mae_f / fps
+            logging.info(f"Duration MAE: {mae_f:.2f} frames ({mae_f / fps:.3f}s)")
 
         # 4. Pronunciation & Alignment: Kana-CER
         worst_cases = []

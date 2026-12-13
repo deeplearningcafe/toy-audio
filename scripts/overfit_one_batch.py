@@ -1,3 +1,4 @@
+import os
 import argparse
 from datetime import datetime
 import logging
@@ -9,6 +10,7 @@ import soundfile as sf
 import torch
 from torch.utils.data import DataLoader
 
+from toy_audio.utils.logging_utils import Logger
 from toy_audio.data.audio import AudioDataset, make_audio_collate_fn
 from toy_audio.trainer import Trainer
 from toy_audio.utils.visualization import save_audio_samples
@@ -121,6 +123,8 @@ def run_overfit_batch_experiment(args) -> None:
     set_seed(cfg.seed)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     cfg.output_dir = f"results/checkpoints/overfit_{timestamp}"
+    os.makedirs(cfg.output_dir, exist_ok=True)
+    Logger.setup_logging(save_dir=cfg.output_dir, logging_name="overfit")
 
     dataset = AudioDataset(
         root_dir=cfg.data_dir,

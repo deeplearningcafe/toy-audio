@@ -73,13 +73,15 @@ def get_model(config, device):
         ).to(device)
 
     model_type = config.get("model_type", "dual_stream")
-    in_channels = config.get("in_channels", 32)
+    data_channels = config.get("in_channels", 32)
+    use_infilling = config.get("use_infilling", False)
+    in_channels = data_channels * 2 if use_infilling else data_channels
     text_dim = cross_attention_dim or 256
 
     if model_type == "dual_stream":
         dit = DualStreamDiT(
             in_channels=in_channels,
-            out_channels=in_channels,
+            out_channels=data_channels,
             patch_size=patch_size,
             hidden_size=config["hidden_dim"],
             depth=config["depth"],
@@ -105,7 +107,7 @@ def get_model(config, device):
         )
         dit = ZipformerTTS(
             in_channels=in_channels,
-            out_channels=in_channels,
+            out_channels=data_channels,
             text_embed_dim=text_dim,
             text_encoder_dim=config.get("text_encoder_dim", 192),
             text_encoder_layers=config.get("text_encoder_layers", 4),
@@ -114,17 +116,13 @@ def get_model(config, device):
             text_encoder_kernel=config.get("text_encoder_kernel", 9),
             text_cond_dim=config.get("text_cond_dim", 128),
             fm_decoder_dim=fm_dim,
-            fm_decoder_downsampling=tuple(
-                config.get("fm_decoder_downsampling", (1, 2, 4, 2, 1))
-            ),
-            fm_decoder_layers=tuple(config.get("fm_decoder_layers", (2, 2, 4, 4, 4))),
-            fm_decoder_kernels=tuple(
-                config.get("fm_decoder_kernels", (31, 15, 7, 15, 31))
-            ),
+            fm_decoder_downsampling=tuple(config.get("fm_decoder_downsampling", (1,))),
+            fm_decoder_layers=tuple(config.get("fm_decoder_layers", (12,))),
+            fm_decoder_kernels=tuple(config.get("fm_decoder_kernels", (15,))),
             fm_decoder_ffn_dim=ffn_dim,
-            fm_decoder_heads=config.get("num_heads", 4),
+            fm_decoder_heads=config.get("num_heads", 8),
             query_head_dim=config.get("query_head_dim", 32),
-            value_head_dim=config.get("value_head_dim", 12),
+            value_head_dim=config.get("value_head_dim", 32),
             pos_head_dim=config.get("pos_head_dim", 4),
             pos_dim=config.get("pos_dim", 48),
             time_embed_dim=config.get("time_embed_dim", 192),
@@ -189,6 +187,9 @@ def get_schedule_loss(config, model, prediction_target, device):
         use_cfm=config.get("use_cfm", False),
         noise_scale=config.get("noise_scale", 1.0),
         exit_weights=exit_weights,
+        use_infilling=config.get("use_infilling", False),
+        infilling_mask_range=tuple(config.get("infilling_mask_range", (0.7, 1.0))),
+        infilling_uncond_prob=config.get("infilling_uncond_prob", 0.2),
     )
     return schedule, loss_fn, model
 

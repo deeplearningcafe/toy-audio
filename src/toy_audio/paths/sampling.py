@@ -14,6 +14,8 @@ class CFGModelWrapper:
         audio_mask: torch.Tensor | None = None,
         cfg_interval: tuple[float, float] = (0.0, 1.0),
         num_loops: int | None = None,
+        use_infilling: bool = False,
+        speech_cond: torch.Tensor | None = None,
     ):
         self.model = model
         self.embeddings = embeddings
@@ -23,6 +25,8 @@ class CFGModelWrapper:
         self.audio_mask = audio_mask
         self.cfg_interval = tuple(cfg_interval)
         self.num_loops = num_loops
+        self.use_infilling = use_infilling
+        self.speech_cond = speech_cond
 
     def __call__(self, x: torch.Tensor, t: torch.Tensor) -> torch.Tensor:
         t_val = t[0].item()
@@ -30,6 +34,13 @@ class CFGModelWrapper:
         active_cfg = self.cfg_scale if in_interval else 1.0
         loop_kw = {"num_loops": self.num_loops} if self.num_loops is not None else {}
 
+        if self.use_infilling:
+            cond = (
+                self.speech_cond
+                if self.speech_cond is not None
+                else torch.zeros_like(x)
+            )
+            x = torch.cat([x, cond], dim=1)
         if self.is_conditional and active_cfg > 1.0 and self.embeddings is not None:
             x_in = torch.cat([x, x], dim=0)
             t_in = torch.cat([t, t], dim=0)
@@ -171,6 +182,8 @@ def generate_samples(
         audio_mask=audio_mask,
         cfg_interval=kwargs.get("cfg_interval", (0.0, 1.0)),
         num_loops=kwargs.get("num_loops", None),
+        use_infilling=kwargs.get("use_infilling", False),
+        speech_cond=kwargs.get("speech_cond", None),
     )
 
     samples = sample_euler(

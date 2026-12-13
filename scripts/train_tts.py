@@ -1,3 +1,4 @@
+import os
 import argparse
 import logging
 import random
@@ -8,6 +9,7 @@ from omegaconf import OmegaConf
 import torch
 from torch.utils.data import DataLoader
 
+from toy_audio.utils.logging_utils import Logger
 from toy_audio.data.audio import (
     AudioDataset,
     TieredBatchSampler,
@@ -42,6 +44,8 @@ def main() -> None:
     set_seed(cfg.seed)
     timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     cfg.output_dir = cfg.get("output_dir", f"results/checkpoints/{timestamp}")
+    os.makedirs(cfg.output_dir, exist_ok=True)
+    Logger.setup_logging(save_dir=cfg.output_dir, logging_name="train")
 
     cfg_dropout = 0.0 if cfg.get("train_duration_only", False) else cfg.cfg_dropout_prob
 

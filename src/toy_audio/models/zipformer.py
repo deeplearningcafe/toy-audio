@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from toy_audio.models.layers import TimeEmbeddings
+from toy_audio.models.layers import MixedPrecisionRMSNorm, TimeEmbeddings
 
 
 def _swoosh_l(x: torch.Tensor) -> torch.Tensor:
@@ -113,6 +113,8 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
 
         in_proj_dim = (2 * query_head_dim + pos_head_dim) * num_heads
         self.in_proj = nn.Linear(embed_dim, in_proj_dim)
+        self.q_norm = MixedPrecisionRMSNorm(query_head_dim)
+        self.k_norm = MixedPrecisionRMSNorm(query_head_dim)
         self.linear_pos = nn.Linear(pos_dim, num_heads * pos_head_dim, bias=False)
 
     def forward(
@@ -132,8 +134,11 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         k = qkvp[..., q_total : 2 * q_total]
         p = qkvp[..., 2 * q_total :]
 
-        q = q.reshape(seq_len, bsz, h, q_dim).permute(2, 1, 0, 3)
-        k = k.reshape(seq_len, bsz, h, q_dim).permute(2, 1, 3, 0)
+        q = self.q_norm(q.reshape(seq_len, bsz, h, q_dim))
+        k = self.k_norm(k.reshape(seq_len, bsz, h, q_dim))
+        # do we need to permute here?
+        q = q.permute(2, 1, 0, 3)
+        k = k.permute(2, 1, 3, 0)
         p = p.reshape(seq_len, bsz, h, p_dim).permute(2, 1, 0, 3)
 
         attn_scores = torch.matmul(q, k) * self.scale
@@ -142,7 +147,7 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
         pos = pos.reshape(-1, 2 * seq_len - 1, h, p_dim).permute(2, 0, 3, 1)
         pos_scores = torch.matmul(p, pos)
 
-        # Convert relative offsets [-(T-1)..T-1] to absolute [T, T] indices
+        # Convert relative offsets [-(T-1)..T-1] to [T, T] indices
         rows = torch.arange(seq_len - 1, -1, -1, device=x.device).unsqueeze(1)
         cols = torch.arange(seq_len, device=x.device).unsqueeze(0)
         idx = (
@@ -160,7 +165,7 @@ class RelPositionMultiheadAttentionWeights(nn.Module):
 
 
 class SelfAttention(nn.Module):
-    """Value projection + aggregation using precomputed attention weights."""
+    """Value projection + aggregation using precomputed attn weights."""
 
     def __init__(
         self,
@@ -173,6 +178,8 @@ class SelfAttention(nn.Module):
         self.value_head_dim = value_head_dim
         self.in_proj = nn.Linear(embed_dim, num_heads * value_head_dim)
         self.out_proj = nn.Linear(num_heads * value_head_dim, embed_dim)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        nn.init.zeros_(self.out_proj.bias)
 
     def forward(
         self,
@@ -196,7 +203,10 @@ class NonlinAttention(nn.Module):
         super().__init__()
         self.hidden_channels = hidden_channels
         self.in_proj = nn.Linear(channels, hidden_channels * 3)
+        self.out_norm = MixedPrecisionRMSNorm(hidden_channels)
         self.out_proj = nn.Linear(hidden_channels, channels)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        nn.init.zeros_(self.out_proj.bias)
 
     def forward(
         self,
@@ -211,7 +221,7 @@ class NonlinAttention(nn.Module):
         v = v.reshape(seq_len, bsz, num_heads, -1).permute(2, 1, 0, 3)
         out = torch.matmul(attn_weights, v)
         out = out.permute(2, 1, 0, 3).reshape(seq_len, bsz, -1)
-        return self.out_proj(out * y)
+        return self.out_proj(self.out_norm(out) * y)
 
 
 class FeedforwardModule(nn.Module):
@@ -222,12 +232,15 @@ class FeedforwardModule(nn.Module):
         dropout: float = 0.0,
     ) -> None:
         super().__init__()
+        # SiLU avoids SwooshL's -0.08 dead slope when Balancer is absent
         self.net = nn.Sequential(
             nn.Linear(embed_dim, feedforward_dim),
-            SwooshL(),
+            nn.SiLU(),
             nn.Dropout(dropout),
             nn.Linear(feedforward_dim, embed_dim),
         )
+        nn.init.normal_(self.net[-1].weight, std=0.02)
+        nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.net(x)
@@ -249,6 +262,8 @@ class ConvolutionModule(nn.Module):
         )
         self.act = SwooshR()
         self.out_proj = nn.Linear(channels, channels)
+        nn.init.normal_(self.out_proj.weight, std=0.02)
+        nn.init.zeros_(self.out_proj.bias)
 
     def forward(
         self,
@@ -264,9 +279,9 @@ class ConvolutionModule(nn.Module):
 
 
 class BypassModule(nn.Module):
-    """Learnable per-channel interpolation between residual and block out."""
+    """Learnable per-channel interpolation between residual and out."""
 
-    def __init__(self, embed_dim: int, init_scale: float = 0.5) -> None:
+    def __init__(self, embed_dim: int, init_scale: float = 0.9) -> None:
         super().__init__()
         self.bypass_scale = nn.Parameter(torch.full((embed_dim,), init_scale))
 
@@ -279,7 +294,7 @@ class BypassModule(nn.Module):
 
 
 class Zipformer2EncoderLayer(nn.Module):
-    """Macaron-style Zipformer block reusing attention weights."""
+    """True Pre-RMSNorm Macaron Zipformer block reusing attn weights."""
 
     def __init__(
         self,
@@ -290,13 +305,19 @@ class Zipformer2EncoderLayer(nn.Module):
         pos_head_dim: int,
         value_head_dim: int,
         feedforward_dim: int,
-        cnn_module_kernel: int = 31,
+        cnn_module_kernel: int = 15,
         dropout: float = 0.0,
         use_conv: bool = True,
     ) -> None:
         super().__init__()
-        self.bypass_mid = BypassModule(embed_dim)
-        self.bypass = BypassModule(embed_dim)
+        self.norm_time = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_attn = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_ff1 = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_na = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_a1 = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_ff2 = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_a2 = MixedPrecisionRMSNorm(embed_dim)
+        self.norm_ff3 = MixedPrecisionRMSNorm(embed_dim)
 
         self.self_attn_weights = RelPositionMultiheadAttentionWeights(
             embed_dim=embed_dim,
@@ -322,10 +343,10 @@ class Zipformer2EncoderLayer(nn.Module):
 
         self.use_conv = use_conv
         if use_conv:
+            self.norm_c1 = MixedPrecisionRMSNorm(embed_dim)
+            self.norm_c2 = MixedPrecisionRMSNorm(embed_dim)
             self.conv_module1 = ConvolutionModule(embed_dim, cnn_module_kernel)
             self.conv_module2 = ConvolutionModule(embed_dim, cnn_module_kernel)
-
-        self.norm = BiasNorm(embed_dim)
 
     def forward(
         self,
@@ -334,35 +355,33 @@ class Zipformer2EncoderLayer(nn.Module):
         time_emb: torch.Tensor | None = None,
         key_padding_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        src_orig = src
+        if time_emb is not None:
+            scale, shift = time_emb.chunk(2, dim=-1)
+            src = src + self.norm_time(src) * scale + shift
+
         attn_weights = self.self_attn_weights(
-            src, pos_emb=pos_emb, key_padding_mask=key_padding_mask
+            self.norm_attn(src),
+            pos_emb=pos_emb,
+            key_padding_mask=key_padding_mask,
         )
 
-        if time_emb is not None:
-            src = src + time_emb
-
-        src = src + self.feed_forward1(src)
-        src = src + self.nonlin_attention(src, attn_weights[0:1])
-        src = src + self.self_attn1(src, attn_weights)
+        src = src + self.feed_forward1(self.norm_ff1(src))
+        src = src + self.nonlin_attention(self.norm_na(src), attn_weights[0:1])
+        src = src + self.self_attn1(self.norm_a1(src), attn_weights)
 
         if self.use_conv:
-            if time_emb is not None:
-                src = src + time_emb
-            src = src + self.conv_module1(src, key_padding_mask)
+            src = src + self.conv_module1(self.norm_c1(src), key_padding_mask)
 
-        src = src + self.feed_forward2(src)
-        src = self.bypass_mid(src_orig, src)
+        src = src + self.feed_forward2(self.norm_ff2(src))
+        src = src + self.self_attn2(self.norm_a2(src), attn_weights)
 
-        src = src + self.self_attn2(src, attn_weights)
         if self.use_conv:
-            if time_emb is not None:
-                src = src + time_emb
-            src = src + self.conv_module2(src, key_padding_mask)
+            src = src + self.conv_module2(self.norm_c2(src), key_padding_mask)
 
-        src = src + self.feed_forward3(src)
-        src = self.norm(src)
-        return self.bypass(src_orig, src)
+        src = src + self.feed_forward3(self.norm_ff3(src))
+        if key_padding_mask is not None:
+            src = src.masked_fill(key_padding_mask.T.unsqueeze(-1), 0.0)
+        return src
 
 
 class Zipformer2Encoder(nn.Module):
@@ -381,11 +400,13 @@ class Zipformer2Encoder(nn.Module):
         self.encoder_pos = CompactRelPositionalEncoding(
             pos_dim, dropout_rate=pos_dropout
         )
-        self.time_emb = (
-            nn.Sequential(SwooshR(), nn.Linear(time_embed_dim, embed_dim))
-            if time_embed_dim != -1
-            else None
-        )
+        if time_embed_dim != -1:
+            proj = nn.Linear(time_embed_dim, 2 * embed_dim)
+            nn.init.zeros_(proj.weight)
+            nn.init.zeros_(proj.bias)
+            self.time_emb = nn.Sequential(nn.SiLU(), proj)
+        else:
+            self.time_emb = None
         self.layers = nn.ModuleList(
             [copy.deepcopy(encoder_layer) for _ in range(num_layers)]
         )
@@ -443,7 +464,7 @@ class SimpleUpsample(nn.Module):
 
 
 class DownsampledZipformer2Encoder(nn.Module):
-    """Wraps a Zipformer2Encoder with temporal downsampling & residual skip."""
+    """Wraps a Zipformer2Encoder with temporal downsampling & residual."""
 
     def __init__(self, encoder: nn.Module, dim: int, downsample: int) -> None:
         super().__init__()
@@ -451,7 +472,8 @@ class DownsampledZipformer2Encoder(nn.Module):
         self.downsample = SimpleDownsample(downsample)
         self.encoder = encoder
         self.upsample = SimpleUpsample(downsample)
-        self.out_combiner = BypassModule(dim)
+        # Start at 0 so coarse 2x features do not erase 1x fine details
+        self.out_combiner = BypassModule(dim, init_scale=0.0)
 
     def forward(
         self,
@@ -516,9 +538,11 @@ class TTSZipformer(nn.Module):
         t_dim = time_embed_dim if use_time_embed else -1
 
         self.in_proj = nn.Linear(in_dim, encoder_dim)
+        self.norm_final = MixedPrecisionRMSNorm(encoder_dim)
         self.out_proj = nn.Linear(encoder_dim, out_dim)
-
         if use_time_embed:
+            nn.init.zeros_(self.out_proj.weight)
+            nn.init.zeros_(self.out_proj.bias)
             self.time_embed = TimeEmbeddings(
                 sinusoidal_dim=256, output_dim=time_embed_dim
             )
@@ -566,9 +590,14 @@ class TTSZipformer(nn.Module):
             time_emb = self.time_embed(t, x).unsqueeze(0)
 
         h = self.in_proj(x.permute(1, 0, 2))
+        if key_padding_mask is not None:
+            h = h.masked_fill(key_padding_mask.T.unsqueeze(-1), 0.0)
         for enc in self.encoders:
             h = enc(h, time_emb=time_emb, key_padding_mask=key_padding_mask)
-        return self.out_proj(h).permute(1, 0, 2)
+        out = self.out_proj(self.norm_final(h)).permute(1, 0, 2)
+        if key_padding_mask is not None:
+            out = out.masked_fill(key_padding_mask.unsqueeze(-1), 0.0)
+        return out
 
 
 def average_upsample(
@@ -605,13 +634,13 @@ class ZipformerTTS(nn.Module):
         text_encoder_kernel: int = 9,
         text_cond_dim: int = 128,
         fm_decoder_dim: int = 512,
-        fm_decoder_downsampling: tuple[int, ...] = (1, 2, 4, 2, 1),
-        fm_decoder_layers: tuple[int, ...] = (2, 2, 4, 4, 4),
-        fm_decoder_kernels: tuple[int, ...] = (31, 15, 7, 15, 31),
+        fm_decoder_downsampling: tuple[int, ...] = (1,),
+        fm_decoder_layers: tuple[int, ...] = (12,),
+        fm_decoder_kernels: tuple[int, ...] = (15,),
         fm_decoder_ffn_dim: int = 1536,
-        fm_decoder_heads: int = 4,
+        fm_decoder_heads: int = 8,
         query_head_dim: int = 32,
-        value_head_dim: int = 12,
+        value_head_dim: int = 32,
         pos_head_dim: int = 4,
         pos_dim: int = 48,
         time_embed_dim: int = 192,
